@@ -13,12 +13,17 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import com.mechel.studytrack.ui.theme.StudyTrackTheme
+import java.io.IOException
+import org.json.JSONException
+import java.time.DateTimeException
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 
@@ -49,34 +54,72 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun StudyTrackApp() {
-    var screen by remember { mutableStateOf("List") }
-    var selectedId by remember { mutableStateOf<Long?>(null) }
-    var selectedFilter by remember { mutableStateOf("All") }
+    val context = LocalContext.current
+    val store = remember(context) { AssignmentStore(context.filesDir) }
+    var assignments by remember { mutableStateOf<List<Assignment>?>(null) }
+    var loading by remember { mutableStateOf(true) }
+    var loadAttempt by remember { mutableIntStateOf(0) }
+    var saveFailed by remember { mutableStateOf(false) }
+    var screen by rememberSaveable { mutableStateOf("List") }
+    var selectedId by rememberSaveable { mutableStateOf<Long?>(null) }
+    var selectedFilter by rememberSaveable { mutableStateOf("All") }
 
-    val assignments = remember {
-        mutableStateListOf(
-            Assignment(
-                1, "UI Prototype", "COMP3074",
-                LocalDate.now().plusDays(2), "High",
-                "Submit the GitHub link and explanation video."
-            ),
-            Assignment(
-                2, "Data Science Lab", "COMP3122",
-                LocalDate.now().plusDays(4), "Medium"
-            ),
-            Assignment(
-                3, "Express Lab", "COMP3123",
-                LocalDate.now().minusDays(1), "Low",
-                isCompleted = true
-            )
-        )
+    LaunchedEffect(store, loadAttempt) {
+        assignments = try {
+            store.load()
+        } catch (_: IOException) {
+            null
+        } catch (_: JSONException) {
+            null
+        } catch (_: DateTimeException) {
+            null
+        }
+        loading = false
     }
 
-    val selected = assignments.find { it.id == selectedId }
+    val savedAssignments = assignments
+    if (savedAssignments == null) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            if (loading) {
+                CircularProgressIndicator()
+            } else {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text("Couldn't open saved assignments.")
+                    Button(onClick = {
+                        loading = true
+                        loadAttempt++
+                    }) { Text("Retry") }
+                }
+            }
+        }
+        return
+    }
 
-    fun updateAssignment(updated: Assignment) {
-        val index = assignments.indexOfFirst { it.id == updated.id }
-        if (index >= 0) assignments[index] = updated
+    val selected = savedAssignments.find { it.id == selectedId }
+
+    fun save(next: List<Assignment>): Boolean {
+        return try {
+            store.save(next)
+            assignments = next
+            true
+        } catch (_: IOException) {
+            saveFailed = true
+            false
+        }
+    }
+
+    fun updateAssignment(updated: Assignment): Boolean =
+        save(savedAssignments.map { if (it.id == updated.id) updated else it })
+
+    if (saveFailed) {
+        AlertDialog(
+            onDismissRequest = { saveFailed = false },
+            title = { Text("Couldn't save changes") },
+            text = { Text("Your previous assignments are still available. Try again.") },
+            confirmButton = {
+                TextButton(onClick = { saveFailed = false }) { Text("OK") }
+            }
+        )
     }
 
     when (screen) {
@@ -89,10 +132,10 @@ fun StudyTrackApp() {
                 },
                 onSave = { assignment ->
                     if (editing) {
-                        updateAssignment(assignment)
-                        screen = "Details"
-                    } else {
-                        assignments.add(assignment)
+                        if (updateAssignment(assignment)) screen = "Details"
+                    } else if (save(savedAssignments + assignment.copy(
+                        id = (savedAssignments.maxOfOrNull { it.id } ?: 0L) + 1L
+                    ))) {
                         selectedFilter = "All"
                         screen = "List"
                     }
@@ -114,9 +157,10 @@ fun StudyTrackApp() {
                         )
                     },
                     onDelete = {
-                        assignments.removeAll { it.id == selected.id }
-                        selectedId = null
-                        screen = "List"
+                        if (save(savedAssignments.filterNot { it.id == selected.id })) {
+                            selectedId = null
+                            screen = "List"
+                        }
                     }
                 )
             } else {
@@ -125,7 +169,7 @@ fun StudyTrackApp() {
         }
 
         else -> AssignmentListScreen(
-            assignments = assignments,
+            assignments = savedAssignments,
             selectedFilter = selectedFilter,
             onFilterChange = { selectedFilter = it },
             onAdd = { screen = "Add" },
@@ -214,8 +258,11 @@ fun AssignmentListScreen(
                                 Text("Due: ${formattedDate(assignment.dueDate)}")
                                 Text("Priority: ${assignment.priority}")
                                 Text(
-                                    if (assignment.isCompleted)
-                                        "Completed" else "Pending",
+                                    when {
+                                        assignment.isCompleted -> "Completed"
+                                        assignment.dueDate.isBefore(LocalDate.now()) -> "Overdue"
+                                        else -> "Pending"
+                                    },
                                     color = MaterialTheme.colorScheme.primary,
                                     fontWeight = FontWeight.SemiBold
                                 )
@@ -236,16 +283,16 @@ fun AssignmentFormScreen(
     onSave: (Assignment) -> Unit
 ) {
     val context = LocalContext.current
-    var title by remember { mutableStateOf(existing?.title ?: "") }
-    var course by remember { mutableStateOf(existing?.course ?: "") }
-    var dueDate by remember {
+    var title by rememberSaveable { mutableStateOf(existing?.title ?: "") }
+    var course by rememberSaveable { mutableStateOf(existing?.course ?: "") }
+    var dueDate by rememberSaveable {
         mutableStateOf<LocalDate?>(existing?.dueDate)
     }
-    var priority by remember {
+    var priority by rememberSaveable {
         mutableStateOf(existing?.priority ?: "Medium")
     }
-    var notes by remember { mutableStateOf(existing?.notes ?: "") }
-    var showErrors by remember { mutableStateOf(false) }
+    var notes by rememberSaveable { mutableStateOf(existing?.notes ?: "") }
+    var showErrors by rememberSaveable { mutableStateOf(false) }
 
     BackHandler { onCancel() }
 
@@ -355,7 +402,7 @@ fun AssignmentFormScreen(
                     ) {
                         onSave(
                             Assignment(
-                                id = existing?.id ?: System.currentTimeMillis(),
+                                id = existing?.id ?: 0L,
                                 title = title.trim(),
                                 course = course.trim(),
                                 dueDate = chosenDate,
@@ -486,6 +533,12 @@ fun AssignmentDetailsScreen(
 @Composable
 fun StudyTrackPreview() {
     StudyTrackTheme {
-        StudyTrackApp()
+        AssignmentListScreen(
+            assignments = emptyList(),
+            selectedFilter = "All",
+            onFilterChange = {},
+            onAdd = {},
+            onOpen = {}
+        )
     }
 }
